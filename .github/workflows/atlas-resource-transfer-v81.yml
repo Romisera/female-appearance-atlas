@@ -1,0 +1,69 @@
+name: Stage exact 81.0 resource archives
+on:
+  push:
+    branches: [release-transfer/atlas-81-0]
+permissions:
+  contents: write
+jobs:
+  transfer:
+    if: github.repository == 'GladosAI/female-appearance-atlas'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Reconstruct exactly the two verified release ZIPs
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cd "$work"
+          mkdir base result
+          gh release download v80.0 --repo "$GITHUB_REPOSITORY" --pattern female-appearance-atlas-images.zip --pattern female-appearance-atlas-offline-copy.zip --dir base
+          curl -fLsS --retry 3 --oauth2-bearer "$GH_TOKEN" -H 'Accept: application/octet-stream' -o transfer.zip 'https://api.github.com/repos/GladosAI/female-appearance-atlas/releases/assets/812856618'
+          printf '%s  %s\n' '1d3e12b60727fbf0044f346762520294bed2ea2b65dc1621728ec12c350b14cb' 'transfer.zip' | sha256sum --check --status
+          python - <<'PY'
+          from pathlib import Path
+          from hashlib import file_digest
+          from zipfile import ZipFile
+          import json
+          old={'female-appearance-atlas-images.zip': 'e35c3e572ece00e8cb534a47e480ae9e5ca006ba80c694392e4a335f4756bf9e', 'female-appearance-atlas-offline-copy.zip': '9556dbec4639594aee3fee07182222f6ecefb80ff6ef1d7a05a912b22d4ab707'}
+          expected={'female-appearance-atlas-images.zip': [1617312152, '58e61898715625ff7d4d823283b044fcbb9e925c81a29886d2b97afe480ea5b0'], 'female-appearance-atlas-offline-copy.zip': [1336610854, '20d4fb2a1fed34fa45fcbe1d4234dfbcd706e0d147e55045c63c5174f2d8b618']}
+          def digest(path):
+              with open(path,'rb') as f:return file_digest(f,'sha256').hexdigest()
+          with ZipFile('transfer.zip') as z:
+              manifest=json.loads(z.read('manifest.json'))
+              assert set(manifest)==set(old)==set(expected)
+              for name,meta in manifest.items():
+                  source=Path('base')/name; target=Path('result')/name
+                  assert digest(source)==old[name]==meta['base_sha256']
+                  assert [meta['size'],meta['target_sha256']]==expected[name]
+                  size=source.stat().st_size; literal=z.read(meta['literal_key'])
+                  with source.open('rb') as src,target.open('wb') as dst:
+                      for kind,pos,n in meta['segments']:
+                          assert kind in {'base','literal'} and type(pos)==type(n)==int and pos>=0 and n>0
+                          if kind=='literal':
+                              assert pos+n<=len(literal);dst.write(literal[pos:pos+n]);continue
+                          assert pos+n<=size;src.seek(pos)
+                          while n:
+                              block=src.read(min(n,2**20));assert block;n-=len(block);dst.write(block)
+                  assert [target.stat().st_size,digest(target)]==expected[name]
+                  print('Verified reconstructed archive:', name, flush=True)
+          PY
+          python - <<'PY'
+          from pathlib import Path
+          import http.client,json,os,urllib.parse
+          expected={'female-appearance-atlas-images.zip': [1617312152, '58e61898715625ff7d4d823283b044fcbb9e925c81a29886d2b97afe480ea5b0'], 'female-appearance-atlas-offline-copy.zip': [1336610854, '20d4fb2a1fed34fa45fcbe1d4234dfbcd706e0d147e55045c63c5174f2d8b618']}
+          for file in expected:
+              target=Path('result')/file
+              conn=http.client.HTTPSConnection('uploads.github.com',timeout=150)
+              url='/repos/GladosAI/female-appearance-atlas/releases/463414598/assets?name='+urllib.parse.quote(file)
+              request={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':'application/zip','Content-Length':str(target.stat().st_size),'User-Agent':'atlas-v80-transfer','Accept':'application/vnd.github+json'}
+              try:
+                  with target.open('rb') as f:
+                      conn.request('POST',url,body=f,headers=request);resp=conn.getresponse();obj=json.loads(resp.read());assert resp.status==201, (resp.status,obj)
+                  expected_size,expected_sha=expected[file]
+                  assert obj['size']==expected_size and obj['digest']=='sha256:'+expected_sha
+                  print('Uploaded verified archive:',file,flush=True)
+              finally: conn.close()
+          PY
